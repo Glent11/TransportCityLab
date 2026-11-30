@@ -27,7 +27,8 @@ services:
     environment:
       POSTGRES_DB: transport
       POSTGRES_USER: transport
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?задайте DB_PASSWORD в файле .env}
+    env_file:
+      - ./local/db.env
     # Порт базы НЕ публикуется: к ней ходят только сервисы района по сети internal.
     volumes:
       - db-data:/var/lib/postgresql/data
