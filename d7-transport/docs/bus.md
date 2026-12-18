@@ -33,18 +33,24 @@ Consumer выполняет операции в следующем порядк�
 
 1. Проверяет подпись HMAC.
 2. Проверяет временную метку события.
-3. Проверяет CloudEvent id по журналу обработанных событий processed.jsonl.
-4. Обрабатывает событие и сохраняет состояние в state.json.
-5. Отмечает событие обработанным.
-6. Подтверждает обработку брокеру через /ack.
+3. В одной транзакции SQLite проверяет CloudEvent id, сохраняет состояние
+   и записывает ID обработанного события.
+4. Только после успешного COMMIT подтверждает обработку брокеру через /ack.
 
 Если подпись неверна, событие не обрабатывается.
 Если событие старше допустимого временного окна, оно отклоняется как stale.
-Если CloudEvent с таким ID уже обработан, событие отклоняется как duplicate.
+Если CloudEvent с таким ID уже обработан, повторное изменение состояния
+не выполняется, а сообщение подтверждается брокеру через /ack.
 
-Идемпотентность обеспечивается журналом обработанных ID и сохранением состояния.
-Повторная доставка уже обработанного CloudEvent не должна повторно выполнять
-изменение состояния.
+Состояние и журнал обработанных ID хранятся в SQLite-файле consumer.sqlite3.
+Они записываются одной транзакцией: это исключает ситуацию, когда состояние
+изменено, а ID события не сохранён, или наоборот. При повторной доставке
+после сбоя между COMMIT и ACK consumer обнаруживает обработанный ID и
+подтверждает сообщение без повторной обработки.
+
+При неверной подписи или устаревшей временной метке consumer отправляет
+отказ брокеру через /reject. После исчерпания лимита попыток брокер
+переносит сообщение в dead-letter.
 
 ## 4. Журналы
 
@@ -66,7 +72,7 @@ Consumer выполняет операции в следующем порядк�
 {"ts":"2026-11-16T12:06:46.924Z","district":"d3-cityhall","service":"consumer","level":"INFO","event":"event.consumed","outcome":"success","msg":"событие обработано","details":{"id":"4994609c-c5cb-4b8d-b605-8b556c18a26e","type":"city.transport.delivery.failed.v1"}}
 
 ## 5. Автоматическая проверка
-Последний повторный запуск от 17.11.2026 завершился результатом 9 из 9.
+Актуальный набор автоматических проверок содержит 11 тестов. Ожидаемый результат успешного запуска: 11 из 11.
 
 ## 6. Хаос-эксперимент
 
@@ -171,6 +177,8 @@ Consumer запускается в другом терминале: `python3 bus
 {"ts": "2026-12-17T12:38:49.073Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "event.consumed", "outcome": "success", "msg": "событие обработано", "details": {"id": "fe54fc6e-0a72-46fd-a9da-2cec37a8ebc4", "type": "city.bank.fee.paid.v1"}}
 {"ts": "2026-12-17T12:38:49.073Z", "district": "d7-transport", "service": "consumer", "level": "WARN", "event": "event.rejected", "outcome": "failure", "msg": "событие отвергнуто: duplicate", "details": {"id": "fe54fc6e-0a72-46fd-a9da-2cec37a8ebc4", "type": "city.bank.fee.paid.v1", "reason": "duplicate"}}
 {"ts": "2026-12-17T12:38:49.082Z", "district": "d7-transport", "service": "consumer", "level": "WARN", "event": "event.rejected", "outcome": "failure", "msg": "событие отвергнуто: stale", "details": {"id": "35906e54-7461-4244-83aa-8244d403e32d", "type": "city.bank.fee.paid.v1", "reason": "stale"}}
+### Исторический результат проверки (9 тестов, до расширения набора)
+
 {"ts": "2026-12-17T12:38:49.087Z", "district": "unknown", "service": "producer", "level": "ERROR", "event": "service.error", "outcome": "failure", "msg": "брокер недоступен, событие в очереди", "details": {"id": "ff685aeb-e72c-41e4-81c3-fd79c517815b", "error": "<urlopen error [Errno 111] Connection refused>"}}
 {"ts": "2026-12-17T12:38:49.504Z", "district": "unknown", "service": "producer", "level": "INFO", "event": "event.published", "outcome": "success", "msg": "событие отправлено в шину", "details": {"id": "ff685aeb-e72c-41e4-81c3-fd79c517815b", "type": "city.bank.fee.paid.v1"}}
 {"ts": "2026-12-17T12:38:49.508Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "data.change", "outcome": "success", "msg": "событие сохранено идемпотентно", "details": {"key": "2026-000123", "type": "city.bank.fee.paid.v1"}}

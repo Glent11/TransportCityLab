@@ -1,7 +1,7 @@
-"""check-bus.py — 9 проверок пары «продюсер → консьюмер» (ЛР4).
+"""check-bus.py — 11 проверок пары «продюсер → консьюмер» (ЛР4).
 
 Сценарий: поднимает учебный брокер в отдельном процессе, гоняет события,
-проверяет подпись/повтор/окно/доставку/recovery.md. Итог: «пройдено N из 9».
+проверяет подпись, доставку, аварийное восстановление, reject, dead-letter и recovery.md. Итог: «пройдено N из 11».
 
 Запуск: python3 scripts/check-bus.py [--kit ПУТЬ] [--district d4-bank]
 """
@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -87,7 +88,7 @@ def main() -> int:
         return 1
 
     workdir = Path(tempfile.mkdtemp(prefix="check-bus-"))
-    consumer.BASE = workdir          # handle() пишет state.json в изолированную папку
+    consumer.BASE = workdir          # состояние тестов хранится в изолированной папке
     dedup = consumer.Dedup(workdir / "processed.jsonl")
     try:
         # 1. Конверт события валиден
@@ -161,55 +162,85 @@ def main() -> int:
             f"queue={queued}, sent={sent}, poll={received}/{received_again}",
         ))
 
-        # 8. Consumer получил сообщение и аварийно завершился до обработки.
-        # Новый экземпляр загружает тот же журнал и обрабатывает повторную доставку.
+        # 8. Настоящее падение отдельного consumer-процесса после получения.
         topic8 = TOPIC + ".restartcheck"
         event = fresh_event({"application_id": "2026-000777", "amount": 100})
         bussign.sign(event, KEY)
         consumer._post(url, "/publish", {"topic": topic8, "event": event})
 
-        journal3 = workdir / "processed3.jsonl"
-        first_consumer = consumer.Dedup(journal3)
-
-        poll_url = url + "/poll?sub=check3"
-        with urllib.request.urlopen(poll_url, timeout=3) as response:
-            first_messages = json.loads(response.read()).get("messages", [])
-
-        received_before_crash = any(
-            m.get("topic") == topic8
-            and m.get("event", {}).get("id") == event["id"]
-            for m in first_messages
-        )
-        crashed_before_processing = not first_consumer.seen(event["id"])
-
-        # Имитация перезапуска: новый объект читает тот же файл журнала.
-        restarted_consumer = consumer.Dedup(journal3)
-        received_after_restart = consumer.poll_once(
-            url, KEY, [topic8], "check3", restarted_consumer
-        )
-        received_after_ack = consumer.poll_once(
-            url, KEY, [topic8], "check3", consumer.Dedup(journal3)
+        crash_code = """
+import json, os, sys, urllib.request
+url, topic, event_id = sys.argv[1:]
+with urllib.request.urlopen(url + "/poll?sub=check3", timeout=3) as response:
+    messages = json.loads(response.read()).get("messages", [])
+received = any(
+    m.get("topic") == topic and m.get("event", {}).get("id") == event_id
+    for m in messages
+)
+if received:
+    sys.stdout.write("received-before-crash")
+    sys.stdout.flush()
+    os._exit(73)
+os._exit(74)
+"""
+        crash = subprocess.run(
+            [sys.executable, "-c", crash_code, url, topic8, event["id"]],
+            capture_output=True, text=True, timeout=8,
         )
 
-        state_path = workdir / "state.json"
-        st_after = json.loads(state_path.read_text()) if state_path.exists() else {}
-        journal_reloaded = consumer.Dedup(journal3)
-        once = (
-            received_before_crash and crashed_before_processing
-            and received_after_restart == 1
-            and received_after_ack == 0
-            and journal_reloaded.seen(event["id"])
-            and "2026-000777" in st_after
+        # Новый ОС-процесс запускает штатный consumer и получает redelivery.
+        state_dir8 = workdir / "consumer8"
+        consumer_env = os.environ.copy()
+        consumer_env.update({
+            "BUS_BROKER": url,
+            "BUS_KEY": KEY.hex(),
+            "BUS_STATE_DIR": str(state_dir8),
+            "DISTRICT": "check3",
+        })
+        consumer_cmd = [
+            sys.executable, str(kit / "bus/consumer.py"),
+            "--once", "--sub", "check3", "--topics", topic8,
+        ]
+        recovered = subprocess.run(
+            consumer_cmd, capture_output=True, text=True,
+            env=consumer_env, timeout=10,
+        )
+        recovered_again = subprocess.run(
+            consumer_cmd, capture_output=True, text=True,
+            env=consumer_env, timeout=10,
+        )
+
+        db_path8 = state_dir8 / "consumer.sqlite3"
+        db_ok = False
+        state_ok = False
+        if db_path8.exists():
+            with sqlite3.connect(db_path8) as db:
+                db_ok = db.execute(
+                    "SELECT 1 FROM processed_events WHERE id = ?",
+                    (event["id"],),
+                ).fetchone() is not None
+                state_ok = db.execute(
+                    "SELECT 1 FROM consumer_state WHERE state_key = ?",
+                    ("2026-000777",),
+                ).fetchone() is not None
+
+        test8_ok = (
+            crash.returncode == 73
+            and "received-before-crash" in crash.stdout
+            and recovered.returncode == 0
+            and recovered_again.returncode == 0
+            and db_ok and state_ok
         )
         results.append((
             8,
-            "перезапуск consumer после получения, до обработки",
-            once,
-            f"получено до сбоя={received_before_crash}, после перезапуска={received_after_restart}, после ACK={received_after_ack}",
+            "реальное падение consumer после получения и redelivery в новом процессе",
+            test8_ok,
+            f"crash={crash.returncode}, recovery={recovered.returncode}, "
+            f"second={recovered_again.returncode}, db={db_ok}, state={state_ok}",
         ))
 
         # 9. recovery.md у района
-        repo = Path(args.district) if args.district else BASE.parent
+        repo = Path(args.district) if args.district else BASE
         rm = repo / "docs" / "recovery.md"
         need = ["зависимости", "секреты", "порядок запуска", "проверка"]
         ok9 = rm.exists() and all(any(n in ln.lower() for ln in rm.read_text(encoding="utf-8").splitlines()) for n in need)
@@ -218,6 +249,103 @@ def main() -> int:
         else:
             hint = "разделы: " + (", ".join(n for n in need if any(n in ln.lower() for ln in rm.read_text(encoding="utf-8").splitlines())))
         results.append((9, "docs/recovery.md с четырьмя разделами", ok9, hint))
+
+
+        # 10. Некорректная подпись отправляет окончательный отказ брокеру.
+        topic10 = TOPIC + ".rejectcheck"
+        sub10 = "rejectcheck"
+        event10 = fresh_event({"application_id": "2026-000810", "amount": 10})
+        bussign.sign(event10, WRONG_KEY)
+        consumer._post(url, "/publish", {"topic": topic10, "event": event10})
+        reject_result = consumer.process(event10, url, KEY, topic10, sub10, dedup)
+
+        with urllib.request.urlopen(url + "/rejections", timeout=3) as response:
+            rejection_items = json.loads(response.read()).get("rejections", [])
+        rejection_found = any(
+            r.get("topic") == topic10
+            and r.get("id") == event10["id"]
+            and r.get("sub") == sub10
+            and r.get("reason") == "bad_signature"
+            for r in rejection_items
+        )
+
+        with urllib.request.urlopen(url + "/poll?sub=" + sub10, timeout=3) as response:
+            remaining10 = json.loads(response.read()).get("messages", [])
+        target10_redelivered = any(
+            m.get("event", {}).get("id") == event10["id"] for m in remaining10
+        )
+        for message in remaining10:
+            consumer._post(url, "/ack", {
+                "topic": message["topic"],
+                "id": message["event"]["id"],
+                "sub": sub10,
+            })
+
+        ok10 = (
+            reject_result == "bad_signature"
+            and rejection_found
+            and not target10_redelivered
+        )
+        results.append((
+            10,
+            "POST /reject: bad_signature попадает в журнал отказов",
+            ok10,
+            f"process={reject_result}, recorded={rejection_found}, redelivered={target10_redelivered}",
+        ))
+
+        # 11. После MAX_ATTEMPTS брокер переносит сообщение в dead-letter.
+        topic11 = TOPIC + ".deadlettercheck"
+        sub11 = "deadlettercheck"
+        event11 = fresh_event({"application_id": "2026-000811", "amount": 11})
+        bussign.sign(event11, KEY)
+        consumer._post(url, "/publish", {"topic": topic11, "event": event11})
+
+        attempts_ok = True
+        for attempt_no in range(1, 11):
+            with urllib.request.urlopen(url + "/poll?sub=" + sub11, timeout=3) as response:
+                batch = json.loads(response.read()).get("messages", [])
+            target = [
+                m for m in batch
+                if m.get("topic") == topic11
+                and m.get("event", {}).get("id") == event11["id"]
+            ]
+            if len(target) != 1 or target[0].get("attempt") != attempt_no:
+                attempts_ok = False
+
+            # Подтверждаем посторонние сообщения, не затрагивая тестовое.
+            for message in batch:
+                if message.get("event", {}).get("id") != event11["id"]:
+                    consumer._post(url, "/ack", {
+                        "topic": message["topic"],
+                        "id": message["event"]["id"],
+                        "sub": sub11,
+                    })
+
+        # Следующий poll исчерпывает лимит и переносит тестовое сообщение в DLQ.
+        with urllib.request.urlopen(url + "/poll?sub=" + sub11, timeout=3) as response:
+            after_limit = json.loads(response.read()).get("messages", [])
+
+        with urllib.request.urlopen(url + "/dead-letter", timeout=3) as response:
+            dead_letters = json.loads(response.read()).get("dead_letters", [])
+
+        dead_found = any(
+            d.get("topic") == topic11
+            and d.get("event", {}).get("id") == event11["id"]
+            and d.get("sub") == sub11
+            and d.get("attempts") == 10
+            and d.get("reason") == "max_attempts_exceeded"
+            for d in dead_letters
+        )
+        target_after_limit = any(
+            m.get("event", {}).get("id") == event11["id"] for m in after_limit
+        )
+        ok11 = attempts_ok and dead_found and not target_after_limit
+        results.append((
+            11,
+            "dead-letter после 10 попыток доставки",
+            ok11,
+            f"attempts_ok={attempts_ok}, dead_letter={dead_found}, redelivered={target_after_limit}",
+        ))
     finally:
         broker.terminate()
 
@@ -225,8 +353,8 @@ def main() -> int:
     for num, name, ok, hint in results:
         mark = "OK  " if ok else "FAIL"
         print(f"[{mark}] {num}. {name}" + (f"   ({hint})" if hint and not ok else ""))
-    print(f"\nпройдено {passed} из 9")
-    return 0 if passed == 9 else 1
+    print(f"\nпройдено {passed} из 11")
+    return 0 if passed == 11 else 1
 
 
 if __name__ == "__main__":

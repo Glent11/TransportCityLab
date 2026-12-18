@@ -1,7 +1,7 @@
 """Консьюмер событий района 7: проверка подписи и времени,
-дедупликация, идемпотентная обработка, журнал и ack брокеру.
+дедупликация, атомарное сохранение состояния в SQLite и ack брокеру.
 
-Порядок операций сохранён: verify -> fresh -> dedup -> handle -> mark -> ack.
+Порядок операций: verify -> fresh -> SQLite transaction -> ack.
 Использование:
     python3 bus/consumer.py
     python3 bus/consumer.py --sub transport-soc --topics city.events.transport.delivery.failed
@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -62,28 +64,122 @@ def log(event: str, outcome: str = "success", level: str = "INFO", **fields):
 
 
 class Dedup:
-    """Журнал обработанных envelope id: один id — одна обработка."""
+    """Атомарное хранение состояния и обработанных event id в SQLite."""
 
-    def __init__(self, path: Path = PROCESSED):
-        self.path = path
-        self.ids = set()
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    self.ids.add(json.loads(line)["id"])
+    def __init__(self, path: Path | None = None):
+        if path is None:
+            state_dir = Path(os.environ.get("BUS_STATE_DIR", BASE))
+            self.path = state_dir / "consumer.sqlite3"
+            legacy = state_dir / "processed.jsonl"
+        else:
+            supplied = Path(path)
+            if supplied.suffix == ".jsonl":
+                self.path = supplied.with_suffix(".sqlite3")
+                legacy = supplied
+            else:
+                self.path = supplied
+                legacy = supplied.parent / "processed.jsonl"
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS processed_events (
+                    id TEXT PRIMARY KEY,
+                    processed_at TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS consumer_state (
+                    state_key TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )
+            """)
+
+            # Однократный перенос старого журнала, если он есть.
+            if legacy.exists() and legacy != self.path:
+                for line in legacy.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    db.execute(
+                        "INSERT OR IGNORE INTO processed_events(id, processed_at) VALUES (?, ?)",
+                        (record["id"], record.get("ts", "")),
+                    )
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.execute("PRAGMA synchronous=FULL")
+        return db
 
     def seen(self, eid: str) -> bool:
-        return eid in self.ids
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT 1 FROM processed_events WHERE id = ?", (eid,)
+            ).fetchone()
+        return row is not None
 
     def mark(self, eid: str):
-        self.ids.add(eid)
-        record = {
-            "id": eid,
-            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        # Оставлено для совместимости со старым тестовым интерфейсом.
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT OR IGNORE INTO processed_events(id, processed_at) VALUES (?, ?)",
+                (eid, ts),
+            )
+
+    def apply(self, event: dict) -> bool:
+        """В одной транзакции сохраняет изменение состояния и event id.
+
+        False означает, что событие уже было обработано.
+        """
+        event_id = event["id"]
+        event_type = event.get("type", "")
+        data = event.get("data", {})
+
+        if event_type == "city.transport.delivery.failed.v1":
+            source_event_id = data.get("event_id", event_id)
+            target = data.get("target", "unknown")
+            state_key = f"delivery.failed:{source_event_id}:{target}"
+            state = {
+                "type": event_type,
+                "event_id": source_event_id,
+                "target": target,
+                "reason": data.get("reason"),
+                "attempts": data.get("attempts"),
+                "subject": event.get("subject"),
+            }
+        else:
+            state_key = str(data.get("application_id", event_id))
+            state = {"type": event_type, "data": data}
+
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            exists = db.execute(
+                "SELECT 1 FROM processed_events WHERE id = ?", (event_id,)
+            ).fetchone()
+            if exists:
+                db.rollback()
+                return False
+
+            db.execute(
+                """INSERT INTO consumer_state(state_key, event_type, payload_json)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(state_key) DO UPDATE SET
+                     event_type=excluded.event_type,
+                     payload_json=excluded.payload_json""",
+                (state_key, event_type, json.dumps(state, ensure_ascii=False)),
+            )
+            db.execute(
+                "INSERT INTO processed_events(id, processed_at) VALUES (?, ?)",
+                (event_id, ts),
+            )
+            db.commit()
+
+        log("data.change", msg="событие сохранено атомарно",
+            details={"key": state_key, "type": event_type})
+        return True
 
 
 def reject(event: dict, reason: str, broker: str, topic: str, sub: str):
@@ -125,56 +221,27 @@ def reject(event: dict, reason: str, broker: str, topic: str, sub: str):
         )
 
 
-def handle(event: dict):
-    """Идемпотентно сохраняет факт обработки, не выводя payload в журнал.
-
-    Путь вычисляется при каждом вызове через BASE: тестовый стенд может
-    перенаправить BASE во временную папку. Для delivery.failed ключ состояния
-    — пара (event_id, target). Для прочих типов — application_id или envelope id.
-    """
-    state_path = BASE / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    data = event.get("data", {})
-    etype = event.get("type", "")
-
-    if etype == "city.transport.delivery.failed.v1":
-        event_id = data.get("event_id", event["id"])
-        target = data.get("target", "unknown")
-        state_key = f"delivery.failed:{event_id}:{target}"
-        state[state_key] = {
-            "type": etype,
-            "event_id": event_id,
-            "target": target,
-            "reason": data.get("reason"),
-            "attempts": data.get("attempts"),
-            "subject": event.get("subject"),
-        }
-    else:
-        # Универсальная идемпотентная заглушка для учебных событий других районов.
-        state_key = str(data.get("application_id", event["id"]))
-        state[state_key] = {"type": etype, "data": data}
-
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    log("data.change", msg="событие сохранено идемпотентно", details={"key": state_key, "type": etype})
-
-
 def process(event: dict, broker: str, key: bytes, topic: str, sub: str, dedup: Dedup) -> str:
-    """Проверки -> обработка -> журнал -> ack. Возвращает accepted/причину отказа."""
+    """Проверки -> атомарная обработка -> ack."""
     if not bussign.verify(event, key):
         reject(event, "bad_signature", broker, topic, sub)
         return "bad_signature"
     if not bussign.fresh(event):
         reject(event, "stale", broker, topic, sub)
         return "stale"
-    if dedup.seen(event["id"]):
-        reject(event, "duplicate", broker, topic, sub)
+
+    # Состояние и отметка event id фиксируются одной SQLite-транзакцией.
+    if not dedup.apply(event):
+        # Повтор после сбоя между COMMIT и ACK: подтверждаем, не обрабатывая снова.
+        _post(broker, "/ack", {"topic": topic, "id": event["id"], "sub": sub})
+        log("event.duplicate", msg="повтор уже обработанного события подтверждён",
+            details={"id": event["id"]})
         return "duplicate"
 
-    handle(event)  # 1. обработка
-    dedup.mark(event["id"])  # 2. журнал обработанных
-    _post(broker, "/ack", {"topic": topic, "id": event["id"], "sub": sub})  # 3. ack
-    log("event.consumed", msg="событие обработано", details={"id": event["id"], "type": event.get("type")})
+    # ACK отправляется только после успешного COMMIT.
+    _post(broker, "/ack", {"topic": topic, "id": event["id"], "sub": sub})
+    log("event.consumed", msg="событие обработано",
+        details={"id": event["id"], "type": event.get("type")})
     return "accepted"
 
 
