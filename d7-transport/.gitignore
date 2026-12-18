@@ -14,6 +14,12 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
-# прочее
-*.json
-*.jsonl
+
+# Локальное состояние шины событий
+state.json
+processed.jsonl
+
+local/
+
+# Локальная очередь недоставленных событий
+spool/

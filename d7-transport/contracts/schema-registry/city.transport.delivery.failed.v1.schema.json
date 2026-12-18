@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "city.transport.delivery.failed.v1",
+  "title": "Transport delivery failed event data",
+  "description": "Payload for city.transport.delivery.failed.v1",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "source",
+    "target",
+    "reason",
+    "attempts",
+    "first_seen",
+    "last_seen"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "event_type": {
+      "type": "string",
+      "pattern": "^city\\.[a-z0-9]+(?:\\.[a-z0-9]+){2,}\\.v[1-9][0-9]*$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "timeout",
+        "connection_refused",
+        "tls_error",
+        "unauthorized",
+        "schema_invalid",
+        "payload_too_large",
+        "rejected_by_target"
+      ]
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "first_seen": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "last_seen": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "additionalProperties": false
+}

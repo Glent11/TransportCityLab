@@ -34,12 +34,28 @@ def sign(event: dict, key: bytes) -> str:
 
 
 def verify(event: dict, key: bytes) -> bool:
-    """Проверить подпись citysig. Не бросает исключений."""
-    sig = event.get("citysig", "")
-    if not sig:
+    """Проверить подпись citysig. Некорректные события отклоняются без исключений."""
+    if not isinstance(event, dict):
         return False
-    expected = hmac.new(key, canonical_string(event), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(sig, expected)
+
+    sig = event.get("citysig")
+    if not isinstance(sig, str) or not sig:
+        return False
+
+    if not all(isinstance(event.get(field), str) and event[field]
+               for field in FIELDS):
+        return False
+
+    if not isinstance(event.get("data"), dict):
+        return False
+
+    try:
+        expected = hmac.new(
+            key, canonical_string(event), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def parse_time(value: str) -> datetime:

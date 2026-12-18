@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -59,11 +61,29 @@ def main() -> int:
 
     results: list[tuple[int, str, bool, str]] = []
 
-    broker = subprocess.Popen([sys.executable, str(kit / "broker/local_broker.py")],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    url = "http://127.0.0.1:14167"
+    # Для тестового брокера выбирается отдельный свободный порт.
+    # Рабочий брокер на 14167 не затрагивается.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        test_port = sock.getsockname()[1]
+
+    broker_env = os.environ.copy()
+    broker_env["BUS_BROKER_PORT"] = str(test_port)
+    url = f"http://127.0.0.1:{test_port}"
+
+    def start_test_broker():
+        return subprocess.Popen(
+            [sys.executable, str(kit / "broker/local_broker.py")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=broker_env,
+        )
+
+    broker = start_test_broker()
     if not wait_broker(url, broker):
-        print("Брокер набора не поднялся — проверки невозможны")
+        broker.terminate()
+        broker.wait()
+        print("Изолированный тестовый брокер не поднялся — проверки невозможны")
         return 1
 
     workdir = Path(tempfile.mkdtemp(prefix="check-bus-"))
@@ -97,6 +117,7 @@ def main() -> int:
         # 5. Повтор с тем же id → duplicate
         event = fresh_event()
         bussign.sign(event, KEY)
+        consumer._post(url, "/publish", {"topic": TOPIC, "event": event})
         r1 = consumer.process(event, url, KEY, TOPIC, "check", dedup)
         r2 = consumer.process(event, url, KEY, TOPIC, "check", dedup)
         results.append((5, "повтор события → reject duplicate", r1 == "accepted" and r2 == "duplicate", f"{r1}/{r2}"))
@@ -105,38 +126,87 @@ def main() -> int:
         event = fresh_event()
         event["time"] = "2026-10-13T05:07:31.415Z"
         bussign.sign(event, KEY)
+        consumer._post(url, "/publish", {"topic": TOPIC, "event": event})
         r = consumer.process(event, url, KEY, TOPIC, "check", dedup)
         results.append((6, "событие старше окна → reject stale", r == "stale", r))
 
-        # 7. Брокер недоступен → очередь; подъём → доставлено ровно один раз
+        # 7. Брокер недоступен → spool; после восстановления — poll и ACK.
+        topic7 = TOPIC + ".spoolcheck"
         event = fresh_event()
         bussign.sign(event, KEY)
         producer.SPOOL = workdir / "spool"
-        producer.publish(TOPIC, event, "http://127.0.0.1:14999", KEY)   # левый порт: уйдёт в spool
+        producer.publish(topic7, event, "http://127.0.0.1:14999", KEY)
         queued = len(list((workdir / "spool").glob("*.json"))) == 1
-        broker.terminate(); broker.wait()
-        broker = subprocess.Popen([sys.executable, str(kit / "broker/local_broker.py")],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_broker(url, broker)
-        producer.SPOOL = workdir / "spool"
-        producer.flush_spool(url, KEY)
-        d2 = consumer.Dedup(workdir / "processed2.jsonl")
-        r = consumer.process(event, url, KEY, TOPIC, "check2", d2)      # первый приём
-        r_again = consumer.process(event, url, KEY, TOPIC, "check2", d2)  # аварийный повтор
-        results.append((7, "очередь недоставленных: после подъёма брокера — ровно один раз",
-                        queued and r == "accepted" and r_again == "duplicate", f"queue={queued} {r}/{r_again}"))
 
-        # 8. «Падение» после приёма, до обработки → обработка один раз
+        broker.terminate()
+        broker.wait()
+        broker = start_test_broker()
+        restarted = wait_broker(url, broker)
+
+        producer.SPOOL = workdir / "spool"
+        sent = producer.flush_spool(url, KEY) if restarted else 0
+        d2 = consumer.Dedup(workdir / "processed2.jsonl")
+        received = consumer.poll_once(url, KEY, [topic7], "check2", d2) if restarted else 0
+        received_again = consumer.poll_once(url, KEY, [topic7], "check2", d2) if restarted else -1
+
+        test7_ok = (
+            queued and restarted and sent == 1
+            and received == 1 and received_again == 0
+            and d2.seen(event["id"])
+        )
+        results.append((
+            7,
+            "spool после восстановления брокера: poll → обработка → ACK",
+            test7_ok,
+            f"queue={queued}, sent={sent}, poll={received}/{received_again}",
+        ))
+
+        # 8. Consumer получил сообщение и аварийно завершился до обработки.
+        # Новый экземпляр загружает тот же журнал и обрабатывает повторную доставку.
+        topic8 = TOPIC + ".restartcheck"
         event = fresh_event({"application_id": "2026-000777", "amount": 100})
         bussign.sign(event, KEY)
-        st_before = json.loads((workdir / "state.json").read_text()) if (workdir / "state.json").exists() else {}
-        consumer._post(url, "/publish", {"topic": TOPIC, "event": event})
-        d3 = consumer.Dedup(workdir / "processed3.jsonl")
-        consumer.process(event, url, KEY, TOPIC, "check3", d3)  # ack после обработки
-        consumer.process(event, url, KEY, TOPIC, "check3", d3)  # повтор от брокера
-        st_after = json.loads((workdir / "state.json").read_text())
-        once = st_before.get("2026-000777") != st_after.get("2026-000777") and d3.seen(event["id"])
-        results.append((8, "обработка ровно один раз (журнал + ack после обработки)", once, ""))
+        consumer._post(url, "/publish", {"topic": topic8, "event": event})
+
+        journal3 = workdir / "processed3.jsonl"
+        first_consumer = consumer.Dedup(journal3)
+
+        poll_url = url + "/poll?sub=check3"
+        with urllib.request.urlopen(poll_url, timeout=3) as response:
+            first_messages = json.loads(response.read()).get("messages", [])
+
+        received_before_crash = any(
+            m.get("topic") == topic8
+            and m.get("event", {}).get("id") == event["id"]
+            for m in first_messages
+        )
+        crashed_before_processing = not first_consumer.seen(event["id"])
+
+        # Имитация перезапуска: новый объект читает тот же файл журнала.
+        restarted_consumer = consumer.Dedup(journal3)
+        received_after_restart = consumer.poll_once(
+            url, KEY, [topic8], "check3", restarted_consumer
+        )
+        received_after_ack = consumer.poll_once(
+            url, KEY, [topic8], "check3", consumer.Dedup(journal3)
+        )
+
+        state_path = workdir / "state.json"
+        st_after = json.loads(state_path.read_text()) if state_path.exists() else {}
+        journal_reloaded = consumer.Dedup(journal3)
+        once = (
+            received_before_crash and crashed_before_processing
+            and received_after_restart == 1
+            and received_after_ack == 0
+            and journal_reloaded.seen(event["id"])
+            and "2026-000777" in st_after
+        )
+        results.append((
+            8,
+            "перезапуск consumer после получения, до обработки",
+            once,
+            f"получено до сбоя={received_before_crash}, после перезапуска={received_after_restart}, после ACK={received_after_ack}",
+        ))
 
         # 9. recovery.md у района
         repo = Path(args.district) if args.district else BASE.parent

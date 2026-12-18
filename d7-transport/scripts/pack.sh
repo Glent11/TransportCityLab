@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Упаковывает репозиторий района для сдачи и обмена (пока нет Git-сервера, Р7).
 # Использование (из корня репозитория района): scripts/pack.sh
-# Результат: out/dN-код-ДАТА.zip (снимок main) и out/dN-код-ДАТА.bundle (вся история).
+# Результат: out/dN-код-ДАТА.zip (снимок текущего HEAD) и out/dN-код-ДАТА.bundle (вся история).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -25,7 +25,7 @@ if git grep -nIE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e '(password|secret|to
 fi
 
 mkdir -p out
-git archive --format=zip -o "out/${NAME}-${STAMP}.zip" main
+git archive --format=zip -o "out/${NAME}-${STAMP}.zip" HEAD
 git bundle create -q "out/${NAME}-${STAMP}.bundle" --all
 git bundle verify -q "out/${NAME}-${STAMP}.bundle"
 ls -l out/"${NAME}-${STAMP}".*
