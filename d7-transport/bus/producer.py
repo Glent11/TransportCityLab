@@ -15,17 +15,90 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from jsonschema import Draft202012Validator, FormatChecker
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sign as bussign  # noqa: E402
 
 SPOOL = Path(__file__).resolve().parent.parent / "spool"
 SUB = "producer"
+
+TYPE_PATTERN = re.compile(
+    r"city\.[a-z0-9]+(?:\.[a-z0-9]+){2,}\.v[1-9][0-9]*"
+)
+DELIVERY_FAILED_TYPE = "city.transport.delivery.failed.v1"
+SCHEMA_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "contracts"
+    / "schema-registry"
+    / "city.transport.delivery.failed.v1.schema.json"
+)
+
+
+def validate_event(event: dict) -> None:
+    """Проверяет конверт CloudEvents и схему собственного события Транспорта."""
+    if not isinstance(event, dict):
+        raise ValueError("Конверт события должен быть JSON-объектом")
+
+    required = ("specversion", "id", "source", "type", "time", "data")
+    missing = [field for field in required if field not in event]
+    if missing:
+        raise ValueError(f"В конверте отсутствуют поля: {', '.join(missing)}")
+
+    if event["specversion"] != "1.0":
+        raise ValueError("Поддерживается только CloudEvents specversion 1.0")
+
+    try:
+        uuid.UUID(event["id"])
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Поле id должно содержать UUID") from None
+
+    if not isinstance(event["source"], str) or not event["source"].strip():
+        raise ValueError("Поле source должно быть непустой строкой")
+
+    etype = event["type"]
+    if not isinstance(etype, str) or not TYPE_PATTERN.fullmatch(etype):
+        raise ValueError(
+            "Некорректный type: ожидается city.<district>.<object>.<action>.vN"
+        )
+
+    if not isinstance(event["data"], dict):
+        raise ValueError("Поле data должно быть JSON-объектом")
+
+    try:
+        timestamp = datetime.fromisoformat(event["time"].replace("Z", "+00:00"))
+        if timestamp.tzinfo is None or not event["time"].endswith("Z"):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Поле time должно быть временем UTC в формате RFC 3339 с Z") from None
+
+    if "subject" in event and (
+        not isinstance(event["subject"], str) or not event["subject"].strip()
+    ):
+        raise ValueError("Поле subject должно быть непустой строкой")
+
+    if etype == DELIVERY_FAILED_TYPE:
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        validator = Draft202012Validator(
+            schema, format_checker=FormatChecker()
+        )
+        errors = sorted(validator.iter_errors(event["data"]), key=lambda err: list(err.path))
+        if errors:
+            details = "; ".join(
+                f"{'.'.join(str(part) for part in error.path) or 'data'}: {error.message}"
+                for error in errors
+            )
+            raise ValueError(f"data не соответствует JSON Schema: {details}")
+
+        if event.get("subject") != event["data"]["event_id"]:
+            raise ValueError("Для delivery.failed subject должен совпадать с data.event_id")
 
 
 def load_env() -> tuple[str, bytes]:
@@ -84,6 +157,7 @@ def _post(broker: str, path: str, payload: dict) -> dict:
 
 
 def publish(topic: str, event: dict, broker: str, key: bytes) -> bool:
+    validate_event(event)
     bussign.sign(event, key)
     try:
         _post(broker, "/publish", {"topic": topic, "event": event})
@@ -137,6 +211,11 @@ def main():
     args = ap.parse_args()
     broker, key = load_env()
 
+    if args.cmd in ("demo", "publish"):
+        sent = flush_spool(broker, key)
+        if sent:
+            log("event.published", msg=f"из очереди недоставленных доставлено: {sent}")
+
     if args.cmd == "demo":
         failed_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -172,11 +251,6 @@ def main():
     else:
         ap.print_help()
         return
-
-    sent = flush_spool(broker, key)
-    if sent:
-        log("event.published", msg=f"из очереди недоставленных доставлено: {sent}")
-
 
 if __name__ == "__main__":
     main()

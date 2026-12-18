@@ -163,3 +163,29 @@ Consumer запускается в другом терминале: `python3 bus
 ## Ограничение брокера
 
 Брокер хранит очередь в оперативной памяти, поэтому после перезапуска очередь очищается. Producer сохраняет недоставленные события в локальном spool и отправляет их после восстановления брокера.
+
+### Полный вывод автоматической проверки
+
+```text
+{"ts": "2026-12-17T12:38:49.070Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "data.change", "outcome": "success", "msg": "событие сохранено идемпотентно", "details": {"key": "2026-000123", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.073Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "event.consumed", "outcome": "success", "msg": "событие обработано", "details": {"id": "fe54fc6e-0a72-46fd-a9da-2cec37a8ebc4", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.073Z", "district": "d7-transport", "service": "consumer", "level": "WARN", "event": "event.rejected", "outcome": "failure", "msg": "событие отвергнуто: duplicate", "details": {"id": "fe54fc6e-0a72-46fd-a9da-2cec37a8ebc4", "type": "city.bank.fee.paid.v1", "reason": "duplicate"}}
+{"ts": "2026-12-17T12:38:49.082Z", "district": "d7-transport", "service": "consumer", "level": "WARN", "event": "event.rejected", "outcome": "failure", "msg": "событие отвергнуто: stale", "details": {"id": "35906e54-7461-4244-83aa-8244d403e32d", "type": "city.bank.fee.paid.v1", "reason": "stale"}}
+{"ts": "2026-12-17T12:38:49.087Z", "district": "unknown", "service": "producer", "level": "ERROR", "event": "service.error", "outcome": "failure", "msg": "брокер недоступен, событие в очереди", "details": {"id": "ff685aeb-e72c-41e4-81c3-fd79c517815b", "error": "<urlopen error [Errno 111] Connection refused>"}}
+{"ts": "2026-12-17T12:38:49.504Z", "district": "unknown", "service": "producer", "level": "INFO", "event": "event.published", "outcome": "success", "msg": "событие отправлено в шину", "details": {"id": "ff685aeb-e72c-41e4-81c3-fd79c517815b", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.508Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "data.change", "outcome": "success", "msg": "событие сохранено идемпотентно", "details": {"key": "2026-000123", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.513Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "event.consumed", "outcome": "success", "msg": "событие обработано", "details": {"id": "ff685aeb-e72c-41e4-81c3-fd79c517815b", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.530Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "data.change", "outcome": "success", "msg": "событие сохранено идемпотентно", "details": {"key": "2026-000777", "type": "city.bank.fee.paid.v1"}}
+{"ts": "2026-12-17T12:38:49.533Z", "district": "d7-transport", "service": "consumer", "level": "INFO", "event": "event.consumed", "outcome": "success", "msg": "событие обработано", "details": {"id": "fe1f36bd-6a6d-4f68-8ff7-3df954f4ba1f", "type": "city.bank.fee.paid.v1"}}
+[OK  ] 1. конверт CloudEvents (поля, шаблон type, UTC)
+[OK  ] 2. подпись собственного события
+[OK  ] 3. подмена data отвергается
+[OK  ] 4. подпись чужим ключом отвергается
+[OK  ] 5. повтор события → reject duplicate
+[OK  ] 6. событие старше окна → reject stale
+[OK  ] 7. spool после восстановления брокера: poll → обработка → ACK
+[OK  ] 8. перезапуск consumer после получения, до обработки
+[OK  ] 9. docs/recovery.md с четырьмя разделами
+
+пройдено 9 из 9
+```

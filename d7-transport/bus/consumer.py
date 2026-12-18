@@ -86,14 +86,43 @@ class Dedup:
             f.write(json.dumps(record) + "\n")
 
 
-def reject(event: dict, reason: str):
+def reject(event: dict, reason: str, broker: str, topic: str, sub: str):
+    event_id = event.get("id") if isinstance(event, dict) else None
+    event_type = event.get("type") if isinstance(event, dict) else None
+
     log(
         "event.rejected",
         outcome="failure",
         level="WARN",
         msg=f"событие отвергнуто: {reason}",
-        details={"id": event.get("id"), "type": event.get("type"), "reason": reason},
+        details={"id": event_id, "type": event_type, "reason": reason},
     )
+
+    # Без корректного id брокер не сможет найти сообщение для отклонения.
+    if not isinstance(event_id, str) or not event_id.strip():
+        log(
+            "service.error",
+            outcome="failure",
+            level="ERROR",
+            msg="отказ не передан брокеру: отсутствует корректный event id",
+        )
+        return
+
+    try:
+        _post(broker, "/reject", {
+            "topic": topic,
+            "id": event_id,
+            "sub": sub,
+            "reason": reason,
+        })
+    except OSError as exc:
+        log(
+            "service.error",
+            outcome="failure",
+            level="ERROR",
+            msg=f"не удалось передать отказ брокеру: {exc}",
+            details={"id": event_id, "reason": reason},
+        )
 
 
 def handle(event: dict):
@@ -133,13 +162,13 @@ def handle(event: dict):
 def process(event: dict, broker: str, key: bytes, topic: str, sub: str, dedup: Dedup) -> str:
     """Проверки -> обработка -> журнал -> ack. Возвращает accepted/причину отказа."""
     if not bussign.verify(event, key):
-        reject(event, "bad_signature")
+        reject(event, "bad_signature", broker, topic, sub)
         return "bad_signature"
     if not bussign.fresh(event):
-        reject(event, "stale")
+        reject(event, "stale", broker, topic, sub)
         return "stale"
     if dedup.seen(event["id"]):
-        reject(event, "duplicate")
+        reject(event, "duplicate", broker, topic, sub)
         return "duplicate"
 
     handle(event)  # 1. обработка

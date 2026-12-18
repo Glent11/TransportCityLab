@@ -20,3 +20,6 @@ state.json
 processed.jsonl
 
 local/
+
+# Локальная очередь недоставленных событий
+spool/
