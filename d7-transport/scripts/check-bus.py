@@ -1,7 +1,7 @@
-"""check-bus.py — 11 проверок пары «продюсер → консьюмер» (ЛР4).
+"""check-bus.py — 13 проверок пары «продюсер → консьюмер» (ЛР4).
 
 Сценарий: поднимает учебный брокер в отдельном процессе, гоняет события,
-проверяет подпись, доставку, аварийное восстановление, reject, dead-letter и recovery.md. Итог: «пройдено N из 11».
+проверяет подпись, доставку, аварийное восстановление, reject, dead-letter и recovery.md. Итог: «пройдено N из 13».
 
 Запуск: python3 scripts/check-bus.py [--kit ПУТЬ] [--district d4-bank]
 """
@@ -114,6 +114,19 @@ def main() -> int:
         event = fresh_event()
         bussign.sign(event, WRONG_KEY)
         results.append((4, "подпись чужим ключом отвергается", not bussign.verify(event, KEY), ""))
+
+        # 12. Подмена source после подписи отвергается
+        event = fresh_event()
+        bussign.sign(event, KEY)
+        event["source"] = "/d8-other/api"
+        results.append((12, "подмена source отвергается", not bussign.verify(event, KEY), ""))
+
+        # 13. Подмена subject после подписи отвергается
+        event = fresh_event()
+        event["subject"] = "resident-original"
+        bussign.sign(event, KEY)
+        event["subject"] = "resident-tampered"
+        results.append((13, "подмена subject отвергается", not bussign.verify(event, KEY), ""))
 
         # 5. Повтор с тем же id → duplicate
         event = fresh_event()
@@ -353,8 +366,8 @@ os._exit(74)
     for num, name, ok, hint in results:
         mark = "OK  " if ok else "FAIL"
         print(f"[{mark}] {num}. {name}" + (f"   ({hint})" if hint and not ok else ""))
-    print(f"\nпройдено {passed} из 11")
-    return 0 if passed == 11 else 1
+    print(f"\nпройдено {passed} из 13")
+    return 0 if passed == 13 else 1
 
 
 if __name__ == "__main__":

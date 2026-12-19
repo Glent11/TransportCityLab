@@ -22,9 +22,9 @@ def canonical_json(data: dict) -> bytes:
 
 
 def canonical_string(event: dict) -> bytes:
-    """Строка, которую подписываем. Порядок полей фиксирован — не менять."""
-    payload_hash = hashlib.sha256(canonical_json(event.get("data", {}))).hexdigest()
-    return "\n".join([event[f] for f in FIELDS] + [payload_hash]).encode("utf-8")
+    """Каноническое представление всего конверта без самой подписи."""
+    unsigned = {name: value for name, value in event.items() if name != "citysig"}
+    return canonical_json(unsigned)
 
 
 def sign(event: dict, key: bytes) -> str:

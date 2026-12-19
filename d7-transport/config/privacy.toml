@@ -1,0 +1,96 @@
+# Каталог персональных данных района 7 — Транспорт.
+# Фильтр применяет категории к полям верхнего уровня event.data.
+
+district = "transport"
+
+# Технические метаданные
+[field.event_id]
+category = "open"
+reason = "Технический идентификатор события"
+
+[field.event_type]
+category = "open"
+reason = "Тип события из реестра"
+
+[field.source]
+category = "open"
+reason = "Адрес сервиса-источника"
+
+[field.target]
+category = "open"
+reason = "Адрес сервиса-получателя"
+
+[field.reason]
+category = "open"
+reason = "Техническая причина отказа из закрытого словаря"
+
+[field.attempts]
+category = "open"
+reason = "Количество попыток доставки"
+
+[field.first_seen]
+category = "open"
+reason = "Время первой попытки доставки"
+
+[field.last_seen]
+category = "open"
+reason = "Время последней попытки доставки"
+
+[field.received_at]
+category = "open"
+reason = "Время получения события"
+
+[field.request_id]
+category = "open"
+reason = "Технический идентификатор запроса; не должен содержать ПДн"
+
+# Идентификаторы жителей — наружу только псевдонимы
+[field.resident_id]
+category = "pseudonym"
+reason = "Идентификатор жителя"
+
+[field.passport]
+category = "pseudonym"
+reason = "Паспортные данные"
+
+[field.phone]
+category = "pseudonym"
+reason = "Номер телефона"
+
+# Чувствительные сведения — передача запрещена
+[field.diagnosis]
+category = "forbidden"
+reason = "Медицинские сведения высокой чувствительности"
+
+[field.account]
+category = "forbidden"
+reason = "Сведения о банковском счёте"
+
+[field.criminal_record]
+category = "forbidden"
+reason = "Сведения о судимости"
+
+# Дополнительные явно разрешённые технические поля
+[field.subject]
+category = "open"
+reason = "Идентификатор исходного события, не ФИО и не секрет"
+
+[field.status]
+category = "open"
+reason = "Технический статус обработки"
+
+[field.application_id]
+category = "open"
+reason = "Идентификатор заявки, используемый consumer для ключа состояния"
+
+[field.amount]
+category = "open"
+reason = "Числовая сумма в тестовом событии"
+
+[field.currency]
+category = "open"
+reason = "Код валюты ISO 4217, не содержит персональных данных"
+
+[field.payer]
+category = "pseudonym"
+reason = "Идентификатор плательщика, должен передаваться только как псевдоним"

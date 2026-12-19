@@ -25,7 +25,9 @@ from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import sign as bussign  # noqa: E402
+from privacy.boundary import BoundaryError, filter_event  # noqa: E402
 
 SPOOL = Path(__file__).resolve().parent.parent / "spool"
 SUB = "producer"
@@ -104,16 +106,51 @@ def validate_event(event: dict) -> None:
 def load_env() -> tuple[str, bytes]:
     broker = os.environ.get("BUS_BROKER", "http://127.0.0.1:14167")
     key = os.environ.get("BUS_KEY", "")
+    privacy_salt = os.environ.get("PRIVACY_SALT", "")
     envfile = Path(__file__).resolve().parent.parent / ".env"
     if envfile.exists():
         for line in envfile.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.strip().startswith("#"):
                 k, v = line.split("=", 1)
-                broker = broker if k.strip() != "BUS_BROKER" or os.environ.get("BUS_BROKER") else v.strip()
-                key = key if k.strip() != "BUS_KEY" or os.environ.get("BUS_KEY") else v.strip()
+                name, value = k.strip(), v.strip()
+                if name == "BUS_BROKER" and not os.environ.get(name):
+                    broker = value
+                elif name == "BUS_KEY" and not os.environ.get(name):
+                    key = value
+                elif name == "PRIVACY_SALT" and not os.environ.get(name):
+                    privacy_salt = value
     if not key:
         sys.exit("Нет BUS_KEY: задайте в .env (openssl rand -hex 32)")
+    if not privacy_salt:
+        sys.exit("Нет PRIVACY_SALT: задайте соль района в .env")
+    try:
+        bytes.fromhex(privacy_salt)
+    except ValueError:
+        sys.exit("PRIVACY_SALT должен быть шестнадцатеричной строкой")
+    os.environ["PRIVACY_SALT"] = privacy_salt
     return broker, bytes.fromhex(key)
+
+
+
+def ensure_privacy_salt() -> None:
+    """Загружает соль района, даже если publish вызван напрямую."""
+    salt = os.environ.get("PRIVACY_SALT", "")
+    if not salt:
+        envfile = Path(__file__).resolve().parent.parent / ".env"
+        if envfile.exists():
+            for line in envfile.read_text(encoding="utf-8").splitlines():
+                if "=" in line and not line.strip().startswith("#"):
+                    name, value = line.split("=", 1)
+                    if name.strip() == "PRIVACY_SALT":
+                        salt = value.strip()
+                        break
+    if not salt:
+        raise RuntimeError("PRIVACY_SALT не задана")
+    try:
+        bytes.fromhex(salt)
+    except ValueError:
+        raise RuntimeError("PRIVACY_SALT должна быть hex-строкой") from None
+    os.environ["PRIVACY_SALT"] = salt
 
 
 def build_event(etype: str, data: dict, source: str, subject: str | None = None) -> dict:
@@ -157,14 +194,28 @@ def _post(broker: str, path: str, payload: dict) -> dict:
 
 
 def publish(topic: str, event: dict, broker: str, key: bytes) -> bool:
-    validate_event(event)
-    bussign.sign(event, key)
+    """Фильтрует ПДн, проверяет и подписывает событие перед отправкой."""
     try:
-        _post(broker, "/publish", {"topic": topic, "event": event})
+        ensure_privacy_salt()
+        outgoing = filter_event(event)
+    except BoundaryError as exc:
+        log(
+            "event.blocked",
+            level="WARN",
+            outcome="failure",
+            msg="событие остановлено фильтром границы",
+            details={"field": exc.field},
+        )
+        return False
+
+    validate_event(outgoing)
+    bussign.sign(outgoing, key)
+    try:
+        _post(broker, "/publish", {"topic": topic, "event": outgoing})
         log(
             "event.published",
             msg="событие отправлено в шину",
-            details={"id": event["id"], "type": event["type"]},
+            details={"id": outgoing["id"], "type": outgoing["type"]},
         )
         return True
     except OSError as exc:
@@ -173,22 +224,53 @@ def publish(topic: str, event: dict, broker: str, key: bytes) -> bool:
             level="ERROR",
             outcome="failure",
             msg="брокер недоступен, событие в очереди",
-            details={"id": event["id"], "error": str(exc)},
+            details={"id": outgoing["id"], "error": str(exc)},
         )
         SPOOL.mkdir(exist_ok=True)
-        (SPOOL / f"{event['id']}.json").write_text(
-            json.dumps({"topic": topic, "event": event}),
+        (SPOOL / f"{outgoing['id']}.json").write_text(
+            json.dumps({
+                "topic": topic,
+                "event": outgoing,
+                "privacy_filtered": True,
+            }),
             encoding="utf-8",
         )
         return False
 
 
 def flush_spool(broker: str, key: bytes) -> int:
-    """Отправляет накопленные события. Возвращает число доставленных."""
+    """Отправляет накопленные события без повторной фильтрации."""
     sent = 0
     for f in sorted(SPOOL.glob("*.json")):
         item = json.loads(f.read_text(encoding="utf-8"))
-        if publish(item["topic"], item["event"], broker, key):
+        event = item["event"]
+
+        if item.get("privacy_filtered") is True:
+            if not bussign.verify(event, key):
+                log(
+                    "spool.invalid_signature",
+                    level="ERROR",
+                    outcome="failure",
+                    msg="запись очереди не прошла проверку подписи",
+                    details={"id": event.get("id")},
+                )
+                continue
+            try:
+                _post(broker, "/publish", {
+                    "topic": item["topic"],
+                    "event": event,
+                })
+            except OSError:
+                continue
+            log(
+                "event.published",
+                msg="событие из очереди отправлено в шину",
+                details={"id": event["id"], "type": event["type"]},
+            )
+            f.unlink()
+            sent += 1
+        elif publish(item["topic"], event, broker, key):
+            # Старые записи очереди проходят фильтр перед повторной отправкой.
             f.unlink()
             sent += 1
     return sent

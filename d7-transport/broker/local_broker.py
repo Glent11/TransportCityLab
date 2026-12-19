@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,31 @@ from urllib.parse import parse_qs, urlparse
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("BUS_BROKER_PORT", "14167"))
 MAX_ATTEMPTS = 10
+
+
+# Защита от прямой публикации необработанных ПДн в обход producer.
+PASSPORT_RE = re.compile(r"(?<!\d)\d{4}\s?\d{6}(?!\d)")
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+7|8)[\s()-]*\d{3}[\s()-]*\d{3}"
+    r"[\s-]*\d{2}[\s-]*\d{2}(?!\d)"
+)
+
+
+def contains_raw_pii(value):
+    """Ищет паспорт и российский телефон во всех вложенных строках."""
+    if isinstance(value, str):
+        checked = re.sub(
+            r"(?<![A-Za-z0-9_])psn:[0-9a-f]{32}(?![A-Za-z0-9_])",
+            "",
+            value,
+        )
+        return bool(PASSPORT_RE.search(checked) or PHONE_RE.search(checked))
+    if isinstance(value, dict):
+        return any(contains_raw_pii(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(contains_raw_pii(v) for v in value)
+    return False
+
 
 _lock = threading.Lock()
 _topics: dict[str, list[dict]] = {}   # очередь событий по темам
@@ -102,6 +128,10 @@ class Handler(BaseHTTPRequestHandler):
                 eid = event.get("id", "")
                 if not topic or not eid:
                     return self._reply(400, {"error": "need topic and event.id"})
+                if contains_raw_pii({k: v for k, v in event.items() if k != "citysig"}):
+                    return self._reply(400, {
+                        "error": "raw personal data is not allowed"
+                    })
                 if eid in _seen:
                     return self._reply(202, {"accepted": True, "duplicate": True, "id": eid})
                 _seen.add(eid)
