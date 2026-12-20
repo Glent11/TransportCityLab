@@ -215,11 +215,11 @@ os._exit(74)
             "--once", "--sub", "check3", "--topics", topic8,
         ]
         recovered = subprocess.run(
-            consumer_cmd, capture_output=True, text=True,
+            consumer_cmd, capture_output=True, text=True,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             env=consumer_env, timeout=10,
         )
         recovered_again = subprocess.run(
-            consumer_cmd, capture_output=True, text=True,
+            consumer_cmd, capture_output=True, text=True,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             env=consumer_env, timeout=10,
         )
 

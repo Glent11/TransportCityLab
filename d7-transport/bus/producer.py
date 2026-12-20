@@ -27,7 +27,8 @@ from jsonschema import Draft202012Validator, FormatChecker
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import sign as bussign  # noqa: E402
-from privacy.boundary import BoundaryError, filter_event  # noqa: E402
+from privacy.boundary import BoundaryError, filter_event
+from soc_forwarder import forward_record  # noqa: E402
 
 SPOOL = Path(__file__).resolve().parent.parent / "spool"
 SUB = "producer"
@@ -173,7 +174,7 @@ def log(event: str, **fields):
     """Журнал Р4: одна строка — один JSON."""
     rec = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "district": os.environ.get("DISTRICT", "unknown"),
+        "district": os.environ.get("DISTRICT", "transport"),
         "service": "producer",
         "level": "INFO",
         "event": event,
@@ -181,6 +182,7 @@ def log(event: str, **fields):
     }
     rec.update(fields)
     print(json.dumps(rec, ensure_ascii=False))
+    forward_record(rec)
 
 
 def _post(broker: str, path: str, payload: dict) -> dict:

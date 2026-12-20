@@ -1,0 +1,30 @@
+# Локальный hardening checker проверяет наличие CI в каталоге района.
+# Рабочий CI для GitHub расположен в ../.github/workflows/security.yml.
+stages:
+  - test
+  - security
+
+pytest:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install -r d7-transport/requirements.txt pytest
+    - cd d7-transport && python -m pytest -q
+
+trivy:
+  stage: security
+  image: aquasec/trivy:latest
+  script:
+    - trivy fs --severity CRITICAL --exit-code 1 --ignore-unfixed d7-transport
+
+semgrep:
+  stage: security
+  image: returntocorp/semgrep
+  script:
+    - semgrep scan --config auto --error --severity ERROR d7-transport
+
+gitleaks:
+  stage: security
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --redact

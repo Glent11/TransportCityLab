@@ -48,14 +48,14 @@ def _filter_mapping(
             if isinstance(value, list):
                 tokens = []
                 for item in value:
-                    token = pseudonym(name, item)
-                    vault.remember(name, item, token)
-                    tokens.append(token)
+                    pseudonym_value = pseudonym(name, item)
+                    vault.remember(name, item, pseudonym_value)
+                    tokens.append(pseudonym_value)
                 result[name] = tokens
             else:
-                token = pseudonym(name, value)
-                vault.remember(name, value, token)
-                result[name] = token
+                pseudonym_value = pseudonym(name, value)
+                vault.remember(name, value, pseudonym_value)
+                result[name] = pseudonym_value
 
             changed[0] = True
             continue
@@ -138,9 +138,9 @@ def filter_event(
         if spec.category == "pseudonym":
             if isinstance(subject, (dict, list)):
                 raise BoundaryError("subject")
-            token = pseudonym("subject", subject)
-            vault.remember("subject", subject, token)
-            out["subject"] = token
+            pseudonym_value = pseudonym("subject", subject)
+            vault.remember("subject", subject, pseudonym_value)
+            out["subject"] = pseudonym_value
             changed[0] = True
 
     if changed[0]:

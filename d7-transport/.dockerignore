@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+local/
+.git/
+.venv/
+__pycache__/
+*.pyc
+tests/
+*.zip
+*.bundle

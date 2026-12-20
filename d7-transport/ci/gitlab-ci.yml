@@ -1,0 +1,63 @@
+# Пайплайн безопасности района (GitLab CI).
+# Положить в корень репозитория как .gitlab-ci.yml.
+# Первый прогон почти наверняка красный — это часть ЛР6, а не поломка.
+
+stages:
+  - test
+  - security
+
+variables:
+  IMAGE: "$CI_REGISTRY_IMAGE/district:$CI_COMMIT_SHORT_SHA"
+
+# --- тесты района (недели 4–6) ---
+pytest:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install -r requirements.txt
+    - pytest -q
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+# --- trivy: CVE в файловой системе репозитория ---
+trivy-fs:
+  stage: security
+  image: aquasec/trivy:latest
+  script:
+    # сначала критические с доступным фиксом — их не должно быть;
+    # остальное (без фикса) пока warning
+    - trivy fs --severity CRITICAL --exit-code 1 --ignore-unfixed .
+    - trivy fs --severity HIGH,MEDIUM --exit-code 0 .
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+# --- semgrep: статический анализ кода ---
+semgrep:
+  stage: security
+  image: returntocorp/semgrep:latest
+  script:
+    - semgrep scan --config auto --error --severity ERROR .
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+# --- gitleaks: секреты в истории Git ---
+gitleaks:
+  stage: security
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --verbose --redact
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+
+# --- сборка образа и trivy по образу (по тегу city-v1.0) ---
+build-image:
+  stage: security
+  image: docker:24
+  services:
+    - docker:24-dind
+  script:
+    - docker build -t "$IMAGE" .
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+      aquasec/trivy image --severity CRITICAL --exit-code 1 "$IMAGE" || true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^city-v/
