@@ -25,6 +25,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r d7-transport/requirements.txt pytest
 
+      - name: Configure test-only privacy salt
+        run: echo "PRIVACY_SALT=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
+
       - name: Run tests
         working-directory: d7-transport
         run: python -m pytest -q
